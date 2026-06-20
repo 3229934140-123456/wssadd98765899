@@ -60,11 +60,22 @@ class AlertRule(Base):
     id = Column(Integer, primary_key=True, index=True)
     customer_id = Column(Integer, ForeignKey("customers.id"), nullable=False)
     name = Column(String(100), nullable=False)
+    priority = Column(Integer, default=0)
     source_type = Column(String(50))
     min_score = Column(Float, default=0.0)
     notification_level = Column(String(20))
     channels = Column(JSON, nullable=False)
     is_enabled = Column(Boolean, default=True)
+
+    quiet_hours_enabled = Column(Boolean, default=False)
+    quiet_hours_start = Column(String(5), default="22:00")
+    quiet_hours_end = Column(String(5), default="08:00")
+    quiet_hours_level_bypass = Column(String(20), default="urgent")
+
+    escalation_enabled = Column(Boolean, default=False)
+    escalation_after_failures = Column(Integer, default=2)
+    escalation_add_channels = Column(JSON)
+
     created_at = Column(DateTime, default=datetime.utcnow)
 
     customer = relationship("Customer", back_populates="alert_rules")
@@ -99,6 +110,7 @@ class Alert(Base):
     score = Column(Float, nullable=False)
     notification_level = Column(String(20), nullable=False)
     channels = Column(JSON, nullable=False)
+    applied_rule_id = Column(Integer, ForeignKey("alert_rules.id"))
     status = Column(String(20), default="pending")
     is_acknowledged = Column(Boolean, default=False)
     acknowledged_at = Column(DateTime)
@@ -111,6 +123,8 @@ class Alert(Base):
 
     customer = relationship("Customer", back_populates="alerts")
     monitored_data = relationship("MonitoredData", back_populates="alerts")
+    tasks = relationship("AlertTask", back_populates="alert", cascade="all, delete-orphan")
+    delivery_logs = relationship("DeliveryLog", back_populates="alert", cascade="all, delete-orphan")
 
 
 class AlertTask(Base):
@@ -121,7 +135,35 @@ class AlertTask(Base):
     channel = Column(String(20), nullable=False)
     status = Column(String(20), default="pending")
     retry_count = Column(Integer, default=0)
+    max_retries = Column(Integer, default=3)
     last_attempt_at = Column(DateTime)
+    next_retry_at = Column(DateTime)
     error_message = Column(Text)
+    is_escalation = Column(Boolean, default=False)
+    escalation_trigger = Column(String(50))
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    alert = relationship("Alert", back_populates="tasks")
+    logs = relationship("DeliveryLog", back_populates="task", cascade="all, delete-orphan")
+
+
+class DeliveryLog(Base):
+    __tablename__ = "delivery_logs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    alert_id = Column(Integer, ForeignKey("alerts.id"), nullable=False)
+    task_id = Column(Integer, ForeignKey("alert_tasks.id"), nullable=False)
+    channel = Column(String(20), nullable=False)
+    attempt_number = Column(Integer, default=1)
+    status = Column(String(20), nullable=False)
+    attempted_at = Column(DateTime, default=datetime.utcnow)
+    duration_ms = Column(Integer)
+    request_info = Column(JSON)
+    response_status = Column(Integer)
+    response_body = Column(Text)
+    error_message = Column(Text)
+    raw_result = Column(JSON)
+
+    alert = relationship("Alert", back_populates="delivery_logs")
+    task = relationship("AlertTask", back_populates="logs")

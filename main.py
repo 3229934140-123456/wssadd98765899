@@ -12,7 +12,7 @@ from models import AlertTask
 from schemas import AlertStatus
 from dispatcher import AlertDispatcher
 
-from routers import customers, word_packages, alert_rules, alerts, monitor
+from routers import customers, word_packages, alert_rules, alerts, monitor, channels
 
 logging.basicConfig(
     level=logging.INFO,
@@ -116,6 +116,7 @@ app.include_router(word_packages.router, prefix=api_prefix)
 app.include_router(alert_rules.router, prefix=api_prefix)
 app.include_router(alerts.router, prefix=api_prefix)
 app.include_router(monitor.router, prefix=api_prefix)
+app.include_router(channels.router, prefix=api_prefix)
 
 
 if __name__ == "__main__":

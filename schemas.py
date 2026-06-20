@@ -29,6 +29,13 @@ class AlertStatus(str, Enum):
     PROCESSING = "processing"
     DELIVERED = "delivered"
     FAILED = "failed"
+    PARTIAL = "partial"
+
+
+class DeliveryLogStatus(str, Enum):
+    SUCCESS = "success"
+    FAILED = "failed"
+    RETRYING = "retrying"
 
 
 class CustomerBase(BaseModel):
@@ -121,11 +128,21 @@ class WordPackageResponse(WordPackageBase):
 
 class AlertRuleBase(BaseModel):
     name: str = Field(..., max_length=100)
+    priority: int = Field(0, ge=0, le=100)
     source_type: Optional[str] = Field(None, max_length=50)
     min_score: float = Field(0.0, ge=0.0)
     notification_level: Optional[NotificationLevel] = None
     channels: List[ChannelType]
     is_enabled: bool = True
+
+    quiet_hours_enabled: bool = False
+    quiet_hours_start: str = Field("22:00", max_length=5)
+    quiet_hours_end: str = Field("08:00", max_length=5)
+    quiet_hours_level_bypass: NotificationLevel = NotificationLevel.URGENT
+
+    escalation_enabled: bool = False
+    escalation_after_failures: int = Field(2, ge=1, le=10)
+    escalation_add_channels: List[ChannelType] = []
 
 
 class AlertRuleCreate(AlertRuleBase):
@@ -134,11 +151,21 @@ class AlertRuleCreate(AlertRuleBase):
 
 class AlertRuleUpdate(BaseModel):
     name: Optional[str] = Field(None, max_length=100)
+    priority: Optional[int] = Field(None, ge=0, le=100)
     source_type: Optional[str] = Field(None, max_length=50)
     min_score: Optional[float] = Field(None, ge=0.0)
     notification_level: Optional[NotificationLevel] = None
     channels: Optional[List[ChannelType]] = None
     is_enabled: Optional[bool] = None
+
+    quiet_hours_enabled: Optional[bool] = None
+    quiet_hours_start: Optional[str] = Field(None, max_length=5)
+    quiet_hours_end: Optional[str] = Field(None, max_length=5)
+    quiet_hours_level_bypass: Optional[NotificationLevel] = None
+
+    escalation_enabled: Optional[bool] = None
+    escalation_after_failures: Optional[int] = Field(None, ge=1, le=10)
+    escalation_add_channels: Optional[List[ChannelType]] = None
 
 
 class AlertRuleResponse(AlertRuleBase):
@@ -195,6 +222,40 @@ class MonitoredDataResponse(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class DeliveryTaskDetail(BaseModel):
+    channel: str
+    status: str
+    retry_count: int
+    max_retries: int
+    last_attempt_at: Optional[datetime] = None
+    next_retry_at: Optional[datetime] = None
+    error_message: Optional[str] = None
+    is_escalation: bool = False
+    escalation_trigger: Optional[str] = None
+    delivered_at: Optional[datetime] = None
+
+
+class DeliveryLogResponse(BaseModel):
+    id: int
+    channel: str
+    attempt_number: int
+    status: str
+    attempted_at: datetime
+    duration_ms: Optional[int] = None
+    response_status: Optional[int] = None
+    response_body: Optional[str] = None
+    error_message: Optional[str] = None
+
+    model_config = {"from_attributes": True}
+
+
+class DeliveryStatusResponse(BaseModel):
+    alert_no: str
+    overall_status: str
+    channels: Dict[str, DeliveryTaskDetail]
+    logs: List[DeliveryLogResponse] = []
+
+
 class AlertResponse(BaseModel):
     id: int
     customer_id: int
@@ -203,6 +264,7 @@ class AlertResponse(BaseModel):
     score: float
     notification_level: str
     channels: List[str]
+    applied_rule_id: Optional[int] = None
     status: str
     is_acknowledged: bool
     acknowledged_at: Optional[datetime]
@@ -214,6 +276,11 @@ class AlertResponse(BaseModel):
     updated_at: datetime
 
     model_config = {"from_attributes": True}
+
+
+class AlertDetailResponse(AlertResponse):
+    delivery_tasks: List[DeliveryTaskDetail] = []
+    delivery_logs: List[DeliveryLogResponse] = []
 
 
 class AlertAcknowledgeRequest(BaseModel):
@@ -233,3 +300,33 @@ class AlertQueryParams(BaseModel):
     end_time: Optional[datetime] = None
     page: int = Field(1, ge=1)
     page_size: int = Field(20, ge=1, le=100)
+
+
+class ChannelTestRequest(BaseModel):
+    channel: ChannelType
+    phone: Optional[str] = Field(None, max_length=20)
+    webhook_url: Optional[str] = Field(None, max_length=500)
+    callback_url: Optional[str] = Field(None, max_length=500)
+
+
+class ChannelTestResponse(BaseModel):
+    success: bool
+    channel: str
+    duration_ms: int
+    message: str
+    request_info: Optional[Dict[str, Any]] = None
+    response_status: Optional[int] = None
+    response_body: Optional[str] = None
+    error: Optional[str] = None
+
+
+class AlertStatisticsResponse(BaseModel):
+    total: int = 0
+    pending: int = 0
+    delivered: int = 0
+    failed: int = 0
+    processing: int = 0
+    partial: int = 0
+    acknowledged: int = 0
+    false_positive: int = 0
+    by_level: Dict[str, int] = {}

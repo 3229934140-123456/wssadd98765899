@@ -4,14 +4,56 @@ from sqlalchemy import and_
 from typing import List, Optional, Dict, Any
 from datetime import datetime
 from database import get_db
-from models import Customer, Alert
+from models import Customer, Alert, AlertTask, DeliveryLog
 from schemas import (
-    AlertResponse, AlertAcknowledgeRequest, AlertFalsePositiveRequest,
-    AlertStatus, NotificationLevel
+    AlertResponse, AlertDetailResponse, AlertAcknowledgeRequest, AlertFalsePositiveRequest,
+    AlertStatus, NotificationLevel, DeliveryStatusResponse, DeliveryTaskDetail,
+    DeliveryLogResponse, AlertStatisticsResponse
 )
 from dependencies import get_current_customer
 
 router = APIRouter(prefix="/alerts", tags=["告警管理"])
+
+
+def _build_hit_words(alert: Alert) -> List[Dict[str, Any]]:
+    return [
+        {
+            "word": h["word"],
+            "word_package_id": h["word_package_id"],
+            "word_package_name": h["word_package_name"],
+            "package_type": h["package_type"],
+            "weight": h["weight"],
+            "positions": h["positions"]
+        }
+        for h in alert.hit_words
+    ]
+
+
+def _build_delivery_tasks(alert: Alert) -> List[DeliveryTaskDetail]:
+    tasks = []
+    for task in alert.tasks:
+        delivered_at = None
+        if task.status == AlertStatus.DELIVERED.value:
+            delivered_at = task.last_attempt_at
+
+        tasks.append(DeliveryTaskDetail(
+            channel=task.channel,
+            status=task.status,
+            retry_count=task.retry_count,
+            max_retries=task.max_retries,
+            last_attempt_at=task.last_attempt_at,
+            next_retry_at=task.next_retry_at,
+            error_message=task.error_message,
+            is_escalation=task.is_escalation,
+            escalation_trigger=task.escalation_trigger,
+            delivered_at=delivered_at
+        ))
+    return tasks
+
+
+def _build_delivery_logs(alert: Alert) -> List[DeliveryLogResponse]:
+    logs = sorted(alert.delivery_logs, key=lambda x: (x.channel, x.attempt_number))
+    return [DeliveryLogResponse.model_validate(log) for log in logs]
 
 
 @router.get("", response_model=Dict[str, Any])
@@ -48,27 +90,17 @@ def list_alerts(
         .limit(page_size) \
         .all()
 
-    alert_responses = []
+    items = []
     for alert in alerts:
-        hit_words_info = [
-            {
-                "word": h["word"],
-                "word_package_id": h["word_package_id"],
-                "word_package_name": h["word_package_name"],
-                "package_type": h["package_type"],
-                "weight": h["weight"],
-                "positions": h["positions"]
-            }
-            for h in alert.hit_words
-        ]
-        alert_responses.append({
+        items.append({
             "id": alert.id,
             "customer_id": alert.customer_id,
             "alert_no": alert.alert_no,
-            "hit_words": hit_words_info,
+            "hit_words": _build_hit_words(alert),
             "score": alert.score,
             "notification_level": alert.notification_level,
             "channels": alert.channels,
+            "applied_rule_id": alert.applied_rule_id,
             "status": alert.status,
             "is_acknowledged": alert.is_acknowledged,
             "acknowledged_at": alert.acknowledged_at,
@@ -84,11 +116,11 @@ def list_alerts(
         "total": total,
         "page": page,
         "page_size": page_size,
-        "items": alert_responses
+        "items": items
     }
 
 
-@router.get("/{alert_no}", response_model=AlertResponse)
+@router.get("/{alert_no}", response_model=AlertDetailResponse)
 def get_alert(
     alert_no: str,
     db: Session = Depends(get_db),
@@ -104,26 +136,15 @@ def get_alert(
             detail="告警不存在"
         )
 
-    hit_words_info = [
-        {
-            "word": h["word"],
-            "word_package_id": h["word_package_id"],
-            "word_package_name": h["word_package_name"],
-            "package_type": h["package_type"],
-            "weight": h["weight"],
-            "positions": h["positions"]
-        }
-        for h in alert.hit_words
-    ]
-
-    return AlertResponse(
+    return AlertDetailResponse(
         id=alert.id,
         customer_id=alert.customer_id,
         alert_no=alert.alert_no,
-        hit_words=hit_words_info,
+        hit_words=_build_hit_words(alert),
         score=alert.score,
         notification_level=alert.notification_level,
         channels=alert.channels,
+        applied_rule_id=alert.applied_rule_id,
         status=alert.status,
         is_acknowledged=alert.is_acknowledged,
         acknowledged_at=alert.acknowledged_at,
@@ -132,11 +153,83 @@ def get_alert(
         false_positive_reason=alert.false_positive_reason,
         delivery_status=alert.delivery_status or {},
         created_at=alert.created_at,
-        updated_at=alert.updated_at
+        updated_at=alert.updated_at,
+        delivery_tasks=_build_delivery_tasks(alert),
+        delivery_logs=_build_delivery_logs(alert)
     )
 
 
-@router.post("/{alert_no}/acknowledge", response_model=AlertResponse)
+@router.get("/{alert_no}/delivery-status", response_model=DeliveryStatusResponse)
+def get_delivery_status(
+    alert_no: str,
+    db: Session = Depends(get_db),
+    current_customer: Customer = Depends(get_current_customer)
+):
+    alert = db.query(Alert).filter(
+        Alert.alert_no == alert_no,
+        Alert.customer_id == current_customer.id
+    ).first()
+    if not alert:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="告警不存在"
+        )
+
+    channels_dict = {}
+    for task in alert.tasks:
+        delivered_at = None
+        if task.status == AlertStatus.DELIVERED.value:
+            delivered_at = task.last_attempt_at
+
+        channels_dict[task.channel] = DeliveryTaskDetail(
+            channel=task.channel,
+            status=task.status,
+            retry_count=task.retry_count,
+            max_retries=task.max_retries,
+            last_attempt_at=task.last_attempt_at,
+            next_retry_at=task.next_retry_at,
+            error_message=task.error_message,
+            is_escalation=task.is_escalation,
+            escalation_trigger=task.escalation_trigger,
+            delivered_at=delivered_at
+        )
+
+    logs = _build_delivery_logs(alert)
+
+    return DeliveryStatusResponse(
+        alert_no=alert_no,
+        overall_status=alert.status,
+        channels=channels_dict,
+        logs=logs
+    )
+
+
+@router.get("/{alert_no}/delivery-logs", response_model=List[DeliveryLogResponse])
+def list_delivery_logs(
+    alert_no: str,
+    channel: Optional[str] = Query(None, description="渠道筛选"),
+    db: Session = Depends(get_db),
+    current_customer: Customer = Depends(get_current_customer)
+):
+    alert = db.query(Alert).filter(
+        Alert.alert_no == alert_no,
+        Alert.customer_id == current_customer.id
+    ).first()
+    if not alert:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="告警不存在"
+        )
+
+    query = db.query(DeliveryLog).filter(DeliveryLog.alert_id == alert.id)
+    if channel:
+        query = query.filter(DeliveryLog.channel == channel)
+
+    logs = query.order_by(DeliveryLog.attempted_at.desc()).all()
+    return [DeliveryLogResponse.model_validate(log) for log in logs]
+
+
+@router.post("/{alert_no}/acknowledge", response_model=AlertDetailResponse)
 def acknowledge_alert(
     alert_no: str,
     req: AlertAcknowledgeRequest,
@@ -165,26 +258,15 @@ def acknowledge_alert(
     db.commit()
     db.refresh(alert)
 
-    hit_words_info = [
-        {
-            "word": h["word"],
-            "word_package_id": h["word_package_id"],
-            "word_package_name": h["word_package_name"],
-            "package_type": h["package_type"],
-            "weight": h["weight"],
-            "positions": h["positions"]
-        }
-        for h in alert.hit_words
-    ]
-
-    return AlertResponse(
+    return AlertDetailResponse(
         id=alert.id,
         customer_id=alert.customer_id,
         alert_no=alert.alert_no,
-        hit_words=hit_words_info,
+        hit_words=_build_hit_words(alert),
         score=alert.score,
         notification_level=alert.notification_level,
         channels=alert.channels,
+        applied_rule_id=alert.applied_rule_id,
         status=alert.status,
         is_acknowledged=alert.is_acknowledged,
         acknowledged_at=alert.acknowledged_at,
@@ -193,11 +275,13 @@ def acknowledge_alert(
         false_positive_reason=alert.false_positive_reason,
         delivery_status=alert.delivery_status or {},
         created_at=alert.created_at,
-        updated_at=alert.updated_at
+        updated_at=alert.updated_at,
+        delivery_tasks=_build_delivery_tasks(alert),
+        delivery_logs=_build_delivery_logs(alert)
     )
 
 
-@router.post("/{alert_no}/false-positive", response_model=AlertResponse)
+@router.post("/{alert_no}/false-positive", response_model=AlertDetailResponse)
 def mark_false_positive(
     alert_no: str,
     req: AlertFalsePositiveRequest,
@@ -225,26 +309,15 @@ def mark_false_positive(
     db.commit()
     db.refresh(alert)
 
-    hit_words_info = [
-        {
-            "word": h["word"],
-            "word_package_id": h["word_package_id"],
-            "word_package_name": h["word_package_name"],
-            "package_type": h["package_type"],
-            "weight": h["weight"],
-            "positions": h["positions"]
-        }
-        for h in alert.hit_words
-    ]
-
-    return AlertResponse(
+    return AlertDetailResponse(
         id=alert.id,
         customer_id=alert.customer_id,
         alert_no=alert.alert_no,
-        hit_words=hit_words_info,
+        hit_words=_build_hit_words(alert),
         score=alert.score,
         notification_level=alert.notification_level,
         channels=alert.channels,
+        applied_rule_id=alert.applied_rule_id,
         status=alert.status,
         is_acknowledged=alert.is_acknowledged,
         acknowledged_at=alert.acknowledged_at,
@@ -253,34 +326,13 @@ def mark_false_positive(
         false_positive_reason=alert.false_positive_reason,
         delivery_status=alert.delivery_status or {},
         created_at=alert.created_at,
-        updated_at=alert.updated_at
+        updated_at=alert.updated_at,
+        delivery_tasks=_build_delivery_tasks(alert),
+        delivery_logs=_build_delivery_logs(alert)
     )
 
 
-@router.get("/{alert_no}/delivery-status")
-def get_delivery_status(
-    alert_no: str,
-    db: Session = Depends(get_db),
-    current_customer: Customer = Depends(get_current_customer)
-):
-    alert = db.query(Alert).filter(
-        Alert.alert_no == alert_no,
-        Alert.customer_id == current_customer.id
-    ).first()
-    if not alert:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="告警不存在"
-        )
-
-    return {
-        "alert_no": alert_no,
-        "overall_status": alert.status,
-        "delivery_status": alert.delivery_status or {}
-    }
-
-
-@router.get("/statistics/summary")
+@router.get("/statistics/summary", response_model=AlertStatisticsResponse)
 def get_alert_summary(
     db: Session = Depends(get_db),
     current_customer: Customer = Depends(get_current_customer)
@@ -302,6 +354,10 @@ def get_alert_summary(
         Alert.customer_id == current_customer.id,
         Alert.status == AlertStatus.FAILED
     ).count()
+    partial = db.query(Alert).filter(
+        Alert.customer_id == current_customer.id,
+        Alert.status == "partial"
+    ).count()
     acknowledged = db.query(Alert).filter(
         Alert.customer_id == current_customer.id,
         Alert.is_acknowledged == True
@@ -311,24 +367,22 @@ def get_alert_summary(
         Alert.is_false_positive == True
     ).count()
 
-    level_counts = {}
+    by_level = {}
     for level in NotificationLevel:
         count = db.query(Alert).filter(
             Alert.customer_id == current_customer.id,
             Alert.notification_level == level
         ).count()
-        level_counts[level.value] = count
+        by_level[level.value] = count
 
-    return {
-        "total": total,
-        "by_status": {
-            "pending": pending,
-            "processing": processing,
-            "delivered": delivered,
-            "failed": failed
-        },
-        "by_level": level_counts,
-        "acknowledged": acknowledged,
-        "false_positive": false_positive,
-        "unacknowledged": total - acknowledged
-    }
+    return AlertStatisticsResponse(
+        total=total,
+        pending=pending,
+        delivered=delivered,
+        failed=failed,
+        processing=processing,
+        partial=partial,
+        acknowledged=acknowledged,
+        false_positive=false_positive,
+        by_level=by_level
+    )

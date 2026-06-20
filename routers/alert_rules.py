@@ -81,7 +81,7 @@ def update_alert_rule(
             detail="告警规则不存在"
         )
     
-    update_data = rule_in.dict(exclude_unset=True)
+    update_data = rule_in.model_dump(exclude_unset=True)
     for field, value in update_data.items():
         setattr(rule, field, value)
     

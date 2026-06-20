@@ -1,26 +1,106 @@
 import httpx
 import json
-from typing import Dict, Any, Tuple
-from datetime import datetime
+import time
+from typing import Dict, Any, Tuple, List
+from datetime import datetime, timedelta
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 from config import settings
-from models import Alert, AlertTask, Customer, MonitoredData
+from models import Alert, AlertTask, Customer, MonitoredData, DeliveryLog, AlertRule
 from schemas import AlertStatus, ChannelType
 
 
 class AlertDispatcher:
     def __init__(self, db: Session):
         self.db = db
-        self.max_retries = settings.MAX_RETRY_TIMES
+        self.base_retry_delay_seconds = 30
+        self.retry_multiplier = 2
 
     async def dispatch_all(self):
+        now = datetime.utcnow()
         pending_tasks = self.db.query(AlertTask).filter(
             AlertTask.status.in_([AlertStatus.PENDING, AlertStatus.FAILED]),
-            AlertTask.retry_count < self.max_retries
+            AlertTask.retry_count < AlertTask.max_retries
         ).all()
 
-        for task in pending_tasks:
+        due_tasks = [
+            t for t in pending_tasks
+            if t.next_retry_at is None or t.next_retry_at <= now
+        ]
+
+        for task in due_tasks:
             await self.dispatch_single(task)
+
+        await self._check_escalations()
+
+    async def _check_escalations(self):
+        rules = self.db.query(AlertRule).filter(
+            AlertRule.escalation_enabled == True
+        ).all()
+
+        rule_map = {r.id: r for r in rules}
+
+        alerts = self.db.query(Alert).filter(
+            Alert.applied_rule_id.isnot(None),
+            Alert.status.in_([AlertStatus.PROCESSING, AlertStatus.PARTIAL, AlertStatus.FAILED])
+        ).all()
+
+        for alert in alerts:
+            rule = rule_map.get(alert.applied_rule_id)
+            if not rule or not rule.escalation_enabled:
+                continue
+
+            escalation_channels = rule.escalation_add_channels or []
+            if not escalation_channels:
+                continue
+
+            failed_tasks = self.db.query(AlertTask).filter(
+                AlertTask.alert_id == alert.id,
+                AlertTask.is_escalation == False,
+                AlertTask.status == AlertStatus.FAILED,
+                AlertTask.retry_count >= rule.escalation_after_failures
+            ).all()
+
+            if not failed_tasks:
+                continue
+
+            customer = self.db.query(Customer).filter(Customer.id == alert.customer_id).first()
+            if not customer:
+                continue
+
+            existing_channels = {t.channel for t in alert.tasks}
+            for ch_name in escalation_channels:
+                if ch_name in existing_channels:
+                    continue
+
+                if ch_name == ChannelType.SMS.value and not customer.sms_mobiles:
+                    continue
+                if ch_name == ChannelType.WECHAT.value and not customer.wechat_webhook:
+                    continue
+                if ch_name == ChannelType.DINGTALK.value and not customer.dingtalk_webhook:
+                    continue
+                if ch_name == ChannelType.CALLBACK.value and not customer.callback_url:
+                    continue
+
+                escalation_task = AlertTask(
+                    alert_id=alert.id,
+                    channel=ch_name,
+                    status=AlertStatus.PENDING,
+                    max_retries=2,
+                    is_escalation=True,
+                    escalation_trigger=f"failures_reached_{rule.escalation_after_failures}"
+                )
+                self.db.add(escalation_task)
+
+                alert.delivery_status[ch_name] = {
+                    "status": "pending",
+                    "retry_count": 0,
+                    "max_retries": 2,
+                    "is_escalation": True,
+                    "escalation_trigger": escalation_task.escalation_trigger
+                }
+
+            self.db.commit()
 
     async def dispatch_single(self, task: AlertTask) -> Tuple[bool, str]:
         alert = self.db.query(Alert).filter(Alert.id == task.alert_id).first()
@@ -38,71 +118,132 @@ class AlertDispatcher:
         task.status = AlertStatus.PROCESSING
         task.last_attempt_at = datetime.utcnow()
         task.retry_count += 1
-        self.db.commit()
 
-        alert.delivery_status[task.channel] = {
-            "status": "processing",
-            "retry_count": task.retry_count
-        }
-        self.db.commit()
+        attempt_number = task.retry_count
+        start_time = time.time()
 
-        success, message = False, ""
+        delivery_log = DeliveryLog(
+            alert_id=alert.id,
+            task_id=task.id,
+            channel=task.channel,
+            attempt_number=attempt_number,
+            status="retrying",
+            attempted_at=task.last_attempt_at,
+            request_info={}
+        )
+        self.db.add(delivery_log)
+        self.db.flush()
+
+        success, message, response_info = False, "", {}
         try:
-            if task.channel == ChannelType.SMS:
-                success, message = await self._send_sms(customer, alert, monitored_data)
-            elif task.channel == ChannelType.WECHAT:
-                success, message = await self._send_wechat(customer, alert, monitored_data)
-            elif task.channel == ChannelType.DINGTALK:
-                success, message = await self._send_dingtalk(customer, alert, monitored_data)
-            elif task.channel == ChannelType.CALLBACK:
-                success, message = await self._send_callback(customer, alert, monitored_data)
+            if task.channel == ChannelType.SMS.value:
+                success, message, response_info = await self._send_sms(customer, alert, monitored_data)
+            elif task.channel == ChannelType.WECHAT.value:
+                success, message, response_info = await self._send_wechat(customer, alert, monitored_data)
+            elif task.channel == ChannelType.DINGTALK.value:
+                success, message, response_info = await self._send_dingtalk(customer, alert, monitored_data)
+            elif task.channel == ChannelType.CALLBACK.value:
+                success, message, response_info = await self._send_callback(customer, alert, monitored_data)
             else:
                 message = f"不支持的渠道: {task.channel}"
+                response_info = {}
+
+            duration_ms = int((time.time() - start_time) * 1000)
 
             if success:
                 task.status = AlertStatus.DELIVERED
+                task.error_message = None
+                task.next_retry_at = None
+                delivery_log.status = "success"
+                delivery_log.duration_ms = duration_ms
+                delivery_log.response_status = response_info.get("status_code")
+                delivery_log.response_body = response_info.get("response_body")
+                delivery_log.raw_result = {"success": True, "message": message}
+
                 alert.delivery_status[task.channel] = {
                     "status": "delivered",
                     "retry_count": task.retry_count,
-                    "delivered_at": task.last_attempt_at.isoformat()
+                    "max_retries": task.max_retries,
+                    "delivered_at": task.last_attempt_at.isoformat(),
+                    "last_attempt_at": task.last_attempt_at.isoformat(),
+                    "duration_ms": duration_ms,
+                    "is_escalation": task.is_escalation,
+                    "escalation_trigger": task.escalation_trigger
                 }
+                flag_modified(alert, "delivery_status")
             else:
                 task.status = AlertStatus.FAILED
                 task.error_message = message
+                delivery_log.status = "failed"
+                delivery_log.duration_ms = duration_ms
+                delivery_log.error_message = message
+                delivery_log.response_status = response_info.get("status_code")
+                delivery_log.response_body = response_info.get("response_body")
+                delivery_log.raw_result = {"success": False, "message": message}
+
+                if task.retry_count < task.max_retries:
+                    next_delay = self._calculate_retry_delay(task.retry_count)
+                    task.next_retry_at = datetime.utcnow() + timedelta(seconds=next_delay)
+
                 alert.delivery_status[task.channel] = {
                     "status": "failed",
                     "retry_count": task.retry_count,
-                    "error": message
+                    "max_retries": task.max_retries,
+                    "last_attempt_at": task.last_attempt_at.isoformat(),
+                    "next_retry_at": task.next_retry_at.isoformat() if task.next_retry_at else None,
+                    "error": message,
+                    "is_escalation": task.is_escalation,
+                    "escalation_trigger": task.escalation_trigger
                 }
+                flag_modified(alert, "delivery_status")
 
         except Exception as e:
+            duration_ms = int((time.time() - start_time) * 1000)
             task.status = AlertStatus.FAILED
             task.error_message = str(e)
+            delivery_log.status = "failed"
+            delivery_log.duration_ms = duration_ms
+            delivery_log.error_message = str(e)
+            delivery_log.raw_result = {"success": False, "error": str(e)}
+
+            if task.retry_count < task.max_retries:
+                next_delay = self._calculate_retry_delay(task.retry_count)
+                task.next_retry_at = datetime.utcnow() + timedelta(seconds=next_delay)
+
             alert.delivery_status[task.channel] = {
                 "status": "failed",
                 "retry_count": task.retry_count,
-                "error": str(e)
+                "max_retries": task.max_retries,
+                "last_attempt_at": task.last_attempt_at.isoformat(),
+                "next_retry_at": task.next_retry_at.isoformat() if task.next_retry_at else None,
+                "error": str(e),
+                "is_escalation": task.is_escalation,
+                "escalation_trigger": task.escalation_trigger
             }
+            flag_modified(alert, "delivery_status")
             message = str(e)
 
-        all_delivered = all(
-            v.get("status") == "delivered"
-            for v in alert.delivery_status.values()
-        )
-        all_failed = all(
-            v.get("status") == "failed"
-            for v in alert.delivery_status.values()
-        )
+        self.db.flush()
 
-        if all_delivered:
+        all_tasks = self.db.query(AlertTask).filter(AlertTask.alert_id == alert.id).all()
+        delivered_count = sum(1 for t in all_tasks if t.status == AlertStatus.DELIVERED.value)
+        failed_count = sum(1 for t in all_tasks if t.status == AlertStatus.FAILED.value)
+        total = len(all_tasks)
+
+        if delivered_count == total:
             alert.status = AlertStatus.DELIVERED
-        elif all_failed:
+        elif failed_count == total:
             alert.status = AlertStatus.FAILED
+        elif delivered_count > 0 and failed_count > 0:
+            alert.status = "partial"
         else:
             alert.status = AlertStatus.PROCESSING
 
         self.db.commit()
         return success, message
+
+    def _calculate_retry_delay(self, retry_count: int) -> int:
+        return self.base_retry_delay_seconds * (self.retry_multiplier ** (retry_count - 1))
 
     def _build_alert_content(self, alert: Alert, monitored_data: MonitoredData) -> Dict[str, Any]:
         hit_words = [h["word"] for h in alert.hit_words]
@@ -122,33 +263,33 @@ class AlertDispatcher:
             "created_at": alert.created_at.isoformat()
         }
 
-    async def _send_sms(self, customer: Customer, alert: Alert, monitored_data: MonitoredData) -> Tuple[bool, str]:
+    async def _send_sms(self, customer: Customer, alert: Alert, monitored_data: MonitoredData) -> Tuple[bool, str, Dict[str, Any]]:
         if not customer.sms_mobiles:
-            return False, "未配置短信手机号"
+            return False, "未配置短信手机号", {}
 
         hit_words = [h["word"] for h in alert.hit_words]
         content = f"【舆情告警】{alert.notification_level.upper()} 命中: {','.join(hit_words[:5])} 分数:{alert.score}"
+
+        request_info = {"mobiles": customer.sms_mobiles, "content": content}
 
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
                 response = await client.post(
                     settings.SMS_API_URL,
                     headers={"Authorization": f"Bearer {settings.SMS_API_KEY}"},
-                    json={
-                        "mobiles": customer.sms_mobiles,
-                        "content": content
-                    }
+                    json=request_info
                 )
+                response_body = response.text
                 if response.status_code == 200:
-                    return True, "短信发送成功"
+                    return True, "短信发送成功", {"status_code": response.status_code, "response_body": response_body}
                 else:
-                    return False, f"短信发送失败: {response.status_code} - {response.text}"
+                    return False, f"短信发送失败: {response.status_code} - {response.text}", {"status_code": response.status_code, "response_body": response_body}
         except Exception as e:
-            return False, f"短信发送异常: {str(e)}"
+            return False, f"短信发送异常: {str(e)}", {"status_code": None, "response_body": None}
 
-    async def _send_wechat(self, customer: Customer, alert: Alert, monitored_data: MonitoredData) -> Tuple[bool, str]:
+    async def _send_wechat(self, customer: Customer, alert: Alert, monitored_data: MonitoredData) -> Tuple[bool, str, Dict[str, Any]]:
         if not customer.wechat_webhook:
-            return False, "未配置企业微信Webhook"
+            return False, "未配置企业微信Webhook", {}
 
         data = self._build_alert_content(alert, monitored_data)
         hit_words_str = "、".join(data["hit_words"])
@@ -170,26 +311,33 @@ class AlertDispatcher:
 **告警时间**: {data['created_at']}
 """
 
+        payload = {
+            "msgtype": "markdown",
+            "markdown": {"content": markdown.strip()}
+        }
+
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
                 response = await client.post(
                     customer.wechat_webhook,
-                    json={
-                        "msgtype": "markdown",
-                        "markdown": {"content": markdown.strip()}
-                    }
+                    json=payload
                 )
-                result = response.json()
-                if result.get("errcode") == 0:
-                    return True, "企业微信发送成功"
-                else:
-                    return False, f"企业微信发送失败: {result.get('errmsg', response.text)}"
-        except Exception as e:
-            return False, f"企业微信发送异常: {str(e)}"
+                response_body = response.text
+                try:
+                    result = response.json()
+                except Exception:
+                    result = {}
 
-    async def _send_dingtalk(self, customer: Customer, alert: Alert, monitored_data: MonitoredData) -> Tuple[bool, str]:
+                if result.get("errcode") == 0:
+                    return True, "企业微信发送成功", {"status_code": response.status_code, "response_body": response_body}
+                else:
+                    return False, f"企业微信发送失败: {result.get('errmsg', response.text)}", {"status_code": response.status_code, "response_body": response_body}
+        except Exception as e:
+            return False, f"企业微信发送异常: {str(e)}", {"status_code": None, "response_body": None}
+
+    async def _send_dingtalk(self, customer: Customer, alert: Alert, monitored_data: MonitoredData) -> Tuple[bool, str, Dict[str, Any]]:
         if not customer.dingtalk_webhook:
-            return False, "未配置钉钉Webhook"
+            return False, "未配置钉钉Webhook", {}
 
         data = self._build_alert_content(alert, monitored_data)
         hit_words_str = "、".join(data["hit_words"])
@@ -219,29 +367,36 @@ class AlertDispatcher:
 **告警时间**: {data['created_at']}
 """
 
+        payload = {
+            "msgtype": "markdown",
+            "markdown": {
+                "title": f"舆情告警-{alert.notification_level.upper()}",
+                "text": markdown.strip()
+            }
+        }
+
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
                 response = await client.post(
                     customer.dingtalk_webhook,
-                    json={
-                        "msgtype": "markdown",
-                        "markdown": {
-                            "title": f"舆情告警-{alert.notification_level.upper()}",
-                            "text": markdown.strip()
-                        }
-                    }
+                    json=payload
                 )
-                result = response.json()
-                if result.get("errcode") == 0:
-                    return True, "钉钉发送成功"
-                else:
-                    return False, f"钉钉发送失败: {result.get('errmsg', response.text)}"
-        except Exception as e:
-            return False, f"钉钉发送异常: {str(e)}"
+                response_body = response.text
+                try:
+                    result = response.json()
+                except Exception:
+                    result = {}
 
-    async def _send_callback(self, customer: Customer, alert: Alert, monitored_data: MonitoredData) -> Tuple[bool, str]:
+                if result.get("errcode") == 0:
+                    return True, "钉钉发送成功", {"status_code": response.status_code, "response_body": response_body}
+                else:
+                    return False, f"钉钉发送失败: {result.get('errmsg', response.text)}", {"status_code": response.status_code, "response_body": response_body}
+        except Exception as e:
+            return False, f"钉钉发送异常: {str(e)}", {"status_code": None, "response_body": None}
+
+    async def _send_callback(self, customer: Customer, alert: Alert, monitored_data: MonitoredData) -> Tuple[bool, str, Dict[str, Any]]:
         if not customer.callback_url:
-            return False, "未配置回调地址"
+            return False, "未配置回调地址", {}
 
         data = self._build_alert_content(alert, monitored_data)
         data.update({
@@ -262,9 +417,10 @@ class AlertDispatcher:
                     },
                     json=data
                 )
+                response_body = response.text
                 if 200 <= response.status_code < 300:
-                    return True, "回调推送成功"
+                    return True, "回调推送成功", {"status_code": response.status_code, "response_body": response_body}
                 else:
-                    return False, f"回调推送失败: {response.status_code} - {response.text}"
+                    return False, f"回调推送失败: {response.status_code} - {response.text}", {"status_code": response.status_code, "response_body": response_body}
         except Exception as e:
-            return False, f"回调推送异常: {str(e)}"
+            return False, f"回调推送异常: {str(e)}", {"status_code": None, "response_body": None}
